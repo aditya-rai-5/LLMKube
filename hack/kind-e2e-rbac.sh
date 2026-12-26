@@ -35,6 +35,14 @@
 #      finalizer paths run too), and fail on a forbidden error or a reconcile
 #      error loop.
 #
+# RBAC_E2E_NAMESPACED=true runs the same steps as a namespace-scoped install
+# (#2672). Step 3 then takes the ServiceAccount's RBAC from charts/llmkube
+# rendered with controllerManager.watchNamespaces set to the fixtures
+# namespace, since only the chart ships per-namespace Roles, and the manager
+# gets the --watch-namespaces list the same render passes to its Deployment.
+# A List or Watch that is not limited to the watched namespaces works under
+# the ClusterRole and is forbidden here.
+#
 # Forbidden errors are collected from three places: the operator log, the
 # status of the fixture objects (some reconcilers, ModelRouter among them,
 # write a failed API call into a condition and return nil, so it never
@@ -52,6 +60,9 @@
 #     SLO integrations whose CRDs are absent, federation edge mode).
 #
 # Environment (all optional):
+#   RBAC_E2E_NAMESPACED           true runs against the chart's namespace-scoped
+#                                 RBAC instead of the generated ClusterRole
+#                                 (default false; needs helm)
 #   RBAC_E2E_CLUSTER              kind cluster name (default llmkube-rbac)
 #   RBAC_E2E_KIND_NODE_IMAGE      kind node image when creating the cluster
 #   RBAC_E2E_DELETE_CLUSTER       true deletes the cluster on exit (default false:
@@ -61,7 +72,8 @@
 #                                 leader-election Lease (default llmkube-rbac-system)
 #   RBAC_E2E_FIXTURES_NAMESPACE   namespace the fixtures go in (default llmkube-rbac-fixtures)
 #   RBAC_E2E_FIXTURES_DIR         fixtures directory, applied recursively with
-#                                 `kubectl apply -n <fixtures namespace>`
+#                                 `kubectl apply -n <fixtures namespace>`; the
+#                                 local-source Model the script writes is added
 #   RBAC_E2E_WATCH_SECONDS        how long to watch after applying fixtures (default 180)
 #   RBAC_E2E_TEARDOWN_SECONDS     how long to wait for fixture deletion (default 90)
 #   RBAC_E2E_LOOP_THRESHOLD       fail when one object logs the same "Reconciler
@@ -76,7 +88,8 @@
 #   RBAC_E2E_TOKEN_DURATION       ServiceAccount token lifetime (default 1h)
 #   RBAC_E2E_WORKDIR              where the kubeconfigs, binary and operator log
 #                                 go (default: a new mktemp directory)
-#   KIND, KUBECTL, KUSTOMIZE      tool overrides (the Make target passes these)
+#   KIND, KUBECTL, KUSTOMIZE, HELM
+#                                 tool overrides (the Make targets pass the first three)
 #
 # Exit status: 0 pass, 1 forbidden error / reconcile loop / operator exit,
 # 2 setup failure.
@@ -85,6 +98,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+NAMESPACED="${RBAC_E2E_NAMESPACED:-false}"
 CLUSTER="${RBAC_E2E_CLUSTER:-llmkube-rbac}"
 KIND_NODE_IMAGE="${RBAC_E2E_KIND_NODE_IMAGE:-}"
 DELETE_CLUSTER="${RBAC_E2E_DELETE_CLUSTER:-false}"
@@ -105,6 +119,7 @@ WORKDIR="${RBAC_E2E_WORKDIR:-}"
 KIND="${KIND:-kind}"
 KUBECTL="${KUBECTL:-kubectl}"
 KUSTOMIZE="${KUSTOMIZE:-${REPO_ROOT}/bin/kustomize}"
+HELM="${HELM:-helm}"
 
 # Every cluster-scoped object this run creates carries this prefix (RBAC) or
 # the llmkube.dev/rbac-e2e=true label (fixtures), so cleanup can find them.
@@ -115,6 +130,12 @@ LEASE_ID="882d6afe.llmkube.dev"
 FORBIDDEN_RE='is forbidden|forbidden:'
 FIXTURE_KINDS="models.inference.llmkube.dev,inferenceservices.inference.llmkube.dev,modelrouters.inference.llmkube.dev,modelpools.inference.llmkube.dev,loraadapters.inference.llmkube.dev,gpuquotas.inference.llmkube.dev"
 
+# What the run proves, for the log lines.
+RBAC_DESC="the generated RBAC"
+[[ "${NAMESPACED}" == "true" ]] && RBAC_DESC="the chart's namespace-scoped RBAC"
+
+# The --watch-namespaces list; empty watches every namespace.
+WATCH_NAMESPACES=""
 OPERATOR_PID=""
 CLEANED_UP=false
 
@@ -140,6 +161,11 @@ preflight() {
 	require jq
 	[[ -n "${MANAGER_BIN}" ]] || require go
 	[[ -x "${KUSTOMIZE}" ]] || die "kustomize not found at ${KUSTOMIZE} (run 'make kustomize' or use 'make test-e2e-rbac')"
+	case "${NAMESPACED}" in
+	true) require "${HELM}" "the namespace-scoped RBAC is rendered from charts/llmkube" ;;
+	false) ;;
+	*) die "RBAC_E2E_NAMESPACED must be true or false, not '${NAMESPACED}'" ;;
+	esac
 	[[ -d "${FIXTURES_DIR}" ]] || die "fixtures directory ${FIXTURES_DIR} does not exist"
 	case "${WATCH_SECONDS}${TEARDOWN_SECONDS}${LOOP_THRESHOLD}" in
 	*[!0-9]*) die "RBAC_E2E_WATCH_SECONDS, RBAC_E2E_TEARDOWN_SECONDS and RBAC_E2E_LOOP_THRESHOLD must be integers" ;;
@@ -155,6 +181,33 @@ preflight() {
 	OPERATOR_LOG="${WORKDIR}/operator.log"
 	STATUS_FINDINGS="${WORKDIR}/status-forbidden.txt"
 	: >"${STATUS_FINDINGS}"
+	write_local_model_fixture
+}
+
+# write_local_model_fixture adds the one fixture that cannot be a static file:
+# a Model with a local source, whose path has to exist on the host the manager
+# runs on. The controller keeps its own copy of such a source, and deleting the
+# Model with reclaimPolicy Delete first lists the Models of every watched
+# namespace, uncached, to see whether another one shares the copy. That List
+# was one of the two unscoped ones #2638 fixed.
+write_local_model_fixture() {
+	LOCAL_SOURCE_DIR="${WORKDIR}/local-source"
+	GENERATED_FIXTURES_DIR="${WORKDIR}/fixtures"
+	mkdir -p "${LOCAL_SOURCE_DIR}" "${GENERATED_FIXTURES_DIR}"
+	# Not a real GGUF: a header that does not parse is non-fatal.
+	echo "rbac-e2e" >"${LOCAL_SOURCE_DIR}/model.gguf"
+	cat >"${GENERATED_FIXTURES_DIR}/local-model.yaml" <<EOF
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: rbac-local
+spec:
+  source: file://${LOCAL_SOURCE_DIR}/model.gguf
+  format: gguf
+  reclaimPolicy: Delete
+  hardware:
+    accelerator: cpu
+EOF
 }
 
 ensure_cluster() {
@@ -250,7 +303,8 @@ delete_cluster_scoped_leftovers() {
 		--ignore-not-found >/dev/null 2>&1 || true
 }
 
-render_rbac() {
+# render_generated_rbac writes the RBAC generated from the markers.
+render_generated_rbac() {
 	# Overlay the generated objects with the run's namespace and a prefix. Only
 	# the ServiceAccount, the marker-generated ClusterRole and the
 	# leader-election Role (and their bindings) are taken from config/rbac:
@@ -273,6 +327,39 @@ resources:
 - ${REPO_ROOT}/config/rbac/leader_election_role_binding.yaml
 EOF
 	"${KUSTOMIZE}" build --load-restrictor LoadRestrictionsNone "${overlay}" >"${WORKDIR}/rbac.yaml"
+}
+
+# render_namespaced_rbac writes the RBAC of a namespace-scoped chart install
+# and reads WATCH_NAMESPACES from the same values, so the grants and the
+# manager's flag agree the way they do in a real install.
+render_namespaced_rbac() {
+	# The release name makes the chart's object names the ones the generated
+	# RBAC gets from NAME_PREFIX, so SA_NAME and the cleanup hold in both modes.
+	local render=("${HELM}" template "${NAME_PREFIX%-}" "${REPO_ROOT}/charts/llmkube"
+		--namespace "${OPERATOR_NS}"
+		--set "controllerManager.watchNamespaces={${FIXTURES_NS}}")
+	"${render[@]}" \
+		--show-only templates/serviceaccount.yaml \
+		--show-only templates/clusterrole.yaml \
+		--show-only templates/clusterrolebinding.yaml \
+		--show-only templates/manager-namespaced-rbac.yaml \
+		--show-only templates/role.yaml \
+		--show-only templates/rolebinding.yaml >"${WORKDIR}/rbac.yaml" ||
+		die "rendering the RBAC from charts/llmkube failed"
+
+	WATCH_NAMESPACES="$("${render[@]}" --show-only templates/deployment.yaml |
+		sed -n 's/^ *- --watch-namespaces=//p')" ||
+		die "rendering the Deployment from charts/llmkube failed"
+	[[ ",${WATCH_NAMESPACES}," == *",${FIXTURES_NS},"* ]] ||
+		die "the chart renders --watch-namespaces='${WATCH_NAMESPACES}', which does not list ${FIXTURES_NS}"
+}
+
+render_rbac() {
+	if [[ "${NAMESPACED}" == "true" ]]; then
+		render_namespaced_rbac
+	else
+		render_generated_rbac
+	fi
 
 	# Guard the rewrite: the ClusterRoleBinding must point at this run's
 	# ServiceAccount, or the operator would run with no permissions (or with
@@ -294,7 +381,7 @@ setup_identity() {
 	k create namespace "${FIXTURES_NS}" >/dev/null
 	k label namespace "${OPERATOR_NS}" "${FIXTURES_NS}" "${E2E_LABEL}=true" >/dev/null
 
-	log "binding ${OPERATOR_NS}/${SA_NAME} to the generated ClusterRole and leader-election Role"
+	log "binding ${OPERATOR_NS}/${SA_NAME} to ${RBAC_DESC}"
 	render_rbac
 	k apply -f "${WORKDIR}/rbac.yaml" >/dev/null
 
@@ -332,6 +419,13 @@ EOF
 	if k_sa auth can-i '*' '*' --all-namespaces >/dev/null 2>&1; then
 		die "the ServiceAccount can do anything; some other binding grants it cluster-admin, so the run would prove nothing"
 	fi
+	if [[ "${NAMESPACED}" == "true" ]]; then
+		if k_sa auth can-i list secrets --all-namespaces >/dev/null 2>&1; then
+			die "the ServiceAccount can list Secrets in every namespace, so an unscoped List would pass and the run would prove nothing"
+		fi
+		k_sa auth can-i list secrets -n "${FIXTURES_NS}" >/dev/null 2>&1 ||
+			die "the ServiceAccount cannot list Secrets in ${FIXTURES_NS}; the chart's Role there is not bound to it"
+	fi
 	log "operator identity: ${who}"
 }
 
@@ -352,6 +446,7 @@ operator_running() {
 start_operator() {
 	local extra=()
 	[[ -n "${OPERATOR_ARGS}" ]] && read -r -a extra <<<"${OPERATOR_ARGS}"
+	[[ -n "${WATCH_NAMESPACES}" ]] && log "watching only ${WATCH_NAMESPACES}"
 	mkdir -p "${WORKDIR}/models"
 	log "starting the operator out of cluster (log: ${OPERATOR_LOG})"
 	# Webhooks stay off (no --webhook-cert-path), metrics and probes bind
@@ -364,6 +459,8 @@ start_operator() {
 		--metrics-bind-address=0 \
 		--health-probe-bind-address=0 \
 		--model-cache-path="${WORKDIR}/models" \
+		--allowed-host-path-roots="${LOCAL_SOURCE_DIR}" \
+		--watch-namespaces="${WATCH_NAMESPACES}" \
 		--zap-devel=false \
 		--zap-encoder=json \
 		--zap-stacktrace-level=panic \
@@ -467,7 +564,7 @@ watch_window() {
 
 teardown_fixtures() {
 	log "deleting fixtures with the operator still running (finalizer paths)"
-	if ! k delete -n "${FIXTURES_NS}" -R -f "${FIXTURES_DIR}" --ignore-not-found \
+	if ! k delete -n "${FIXTURES_NS}" -R -f "${FIXTURES_DIR}" -f "${GENERATED_FIXTURES_DIR}" --ignore-not-found \
 		--wait=true --timeout="${TEARDOWN_SECONDS}s" >/dev/null 2>&1; then
 		log "warning: fixtures were not all gone after ${TEARDOWN_SECONDS}s (a finalizer was not released)"
 		k get models,inferenceservices,modelrouters,modelpools,loraadapters,gpuquotas \
@@ -515,7 +612,7 @@ report_forbidden() {
 		fi
 	done <<<"${lines}"
 
-	log "FAIL: forbidden API calls under the generated RBAC:"
+	log "FAIL: forbidden API calls under ${RBAC_DESC}:"
 	if [[ -n "${rows}" ]]; then
 		printf '%s' "${rows}" | sort | uniq -c | sort -rn |
 			while read -r count row; do
@@ -523,12 +620,18 @@ report_forbidden() {
 				printf '  %s: verb=%s resource=%s group="%s" scope=%s (x%s)\n' \
 					"${source}" "${verb}" "${resource}" "${group}" "${scope}" "${count}" >&2
 			done
-		log "missing permissions, as markers:"
-		printf '%s' "${rows}" | cut -d'|' -f2-4 | sort -u |
-			while IFS='|' read -r verb resource group; do
-				printf '  // +kubebuilder:rbac:groups=%s,resources=%s,verbs=%s\n' \
-					"${group:-core}" "${resource}" "${verb}" >&2
-			done
+		if [[ "${NAMESPACED}" == "true" ]]; then
+			log "scope=cluster on a namespaced resource is a List or Watch that ignores --watch-namespaces:"
+			log "list each watched namespace instead (watchscope.ListScopes). Do not add a cluster-wide grant."
+			log "Anything else is a rule missing from charts/llmkube/templates/_manager-rules.tpl."
+		else
+			log "missing permissions, as markers:"
+			printf '%s' "${rows}" | cut -d'|' -f2-4 | sort -u |
+				while IFS='|' read -r verb resource group; do
+					printf '  // +kubebuilder:rbac:groups=%s,resources=%s,verbs=%s\n' \
+						"${group:-core}" "${resource}" "${verb}" >&2
+				done
+		fi
 	fi
 	if [[ -n "${others}" ]]; then
 		printf '%s' "${others}" | sort -u | head -10 | while IFS='|' read -r source msg; do
@@ -587,7 +690,7 @@ main() {
 	fi
 
 	log "applying fixtures from ${FIXTURES_DIR} to ${FIXTURES_NS}"
-	k apply -n "${FIXTURES_NS}" -R -f "${FIXTURES_DIR}" >/dev/null
+	k apply -n "${FIXTURES_NS}" -R -f "${FIXTURES_DIR}" -f "${GENERATED_FIXTURES_DIR}" >/dev/null
 	watch_window
 
 	scan_status
@@ -615,7 +718,7 @@ main() {
 		log "RESULT: FAIL (${elapsed}s)"
 		exit 1
 	fi
-	log "RESULT: PASS: no forbidden errors or reconcile loops under the generated RBAC (${elapsed}s)"
+	log "RESULT: PASS: no forbidden errors or reconcile loops under ${RBAC_DESC} (${elapsed}s)"
 }
 
 main "$@"

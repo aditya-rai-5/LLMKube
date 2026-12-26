@@ -31,7 +31,7 @@ contributors share. The human onboarding narrative lives in
 - `make test-e2e` requires Docker and Kind.
 - `make test-e2e-rbac` requires Docker, Kind and `jq`; it creates (or reuses)
   its own Kind cluster and kubeconfig file, and never touches your current
-  kubectl context.
+  kubectl context. `make test-e2e-rbac-namespaced` also needs `helm`.
 - `make test-e2e-apisix` requires Docker, Kind and `helm`, plus network access
   to the APISIX chart repository.
 - `make test-e2e-multinode` requires Docker and Kind; it creates a two-worker
@@ -58,6 +58,7 @@ contributors share. The human onboarding narrative lives in
 | Alert rule behavior (promtool)      | `make test-chart-rules` |
 | E2E tests (needs Kind)              | `make test-e2e`         |
 | Generated-RBAC e2e (needs Kind)     | `make test-e2e-rbac`   |
+| Namespace-scoped RBAC e2e (needs Kind and Helm) | `make test-e2e-rbac-namespaced` |
 | APISIX e2e (needs Kind and Helm)    | `make test-e2e-apisix` |
 | Multi-node e2e, two workers (needs Kind) | `make test-e2e-multinode` |
 | Format                              | `make fmt`              |
@@ -147,8 +148,12 @@ A change is not done until all of these hold.
   (`hack/kind-e2e-rbac.sh`). It runs the manager out of cluster under only the
   generated ClusterRole and leader-election Role, applies the smoke fixtures
   in `test/e2e-rbac/fixtures`, and fails on any `forbidden` error or reconcile
-  error loop, naming the controller, verb, resource and API group. It does not
-  cover admission webhooks, the metrics endpoint, or reconcile paths the
+  error loop, naming the controller, verb, resource and API group.
+  `make test-e2e-rbac-namespaced` is the same run under the chart's
+  `controllerManager.watchNamespaces` Roles; run it after adding a List or
+  Watch, since one that is not limited to the watched namespaces passes under
+  the ClusterRole and is forbidden there (#2672). Neither run
+  covers admission webhooks, the metrics endpoint, or reconcile paths the
   fixtures do not reach (GPU scheduling, gateway and SLO integrations whose
   CRDs are absent); add a fixture when you add such a path.
 - Do not weaken or delete a test to make a change pass. If a test is genuinely

@@ -336,6 +336,13 @@ test-e2e-apisix: setup-test-e2e manifests generate fmt vet ## Run the APISIX ai-
 test-e2e-rbac: manifests kustomize ## Run the operator under its generated RBAC in kind; fail on forbidden errors.
 	KIND=$(KIND) KUBECTL=$(KUBECTL) KUSTOMIZE=$(KUSTOMIZE) ./hack/kind-e2e-rbac.sh
 
+# The same run as a namespace-scoped install (#2672): the chart's per-namespace
+# Roles and --watch-namespaces instead of the generated ClusterRole, so a List
+# or Watch at cluster scope on a namespaced resource is forbidden. Needs helm.
+.PHONY: test-e2e-rbac-namespaced
+test-e2e-rbac-namespaced: manifests kustomize ## Run the operator under the chart's namespace-scoped RBAC in kind; fail on forbidden errors.
+	RBAC_E2E_NAMESPACED=true KIND=$(KIND) KUBECTL=$(KUBECTL) KUSTOMIZE=$(KUSTOMIZE) ./hack/kind-e2e-rbac.sh
+
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
 	$(GOLANGCI_LINT) run

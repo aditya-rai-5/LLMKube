@@ -234,6 +234,10 @@ make test-e2e
 # (fails on any forbidden error; run after adding an API call to a controller)
 make test-e2e-rbac
 
+# The same run as a namespace-scoped install (per-namespace Roles, needs helm;
+# run after adding a List or Watch to a controller)
+make test-e2e-rbac-namespaced
+
 # GPU E2E tests (requires GPU cluster)
 ./test/e2e/gpu_test.sh
 

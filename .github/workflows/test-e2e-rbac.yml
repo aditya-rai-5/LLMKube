@@ -6,6 +6,10 @@ name: E2E RBAC (kind)
 # so a controller that calls an API with no marker passes every other check
 # and only fails in a real install.
 #
+# The namespaced job runs the same script against the RBAC the chart renders
+# with controllerManager.watchNamespaces set (#2672). A List at cluster scope
+# passes under the generated ClusterRole and is forbidden there.
+#
 # Scoped to the paths that change what the operator calls or what it is
 # granted, so unrelated PRs do not pay for it.
 on:
@@ -14,10 +18,13 @@ on:
       - main
     paths:
       - 'api/**'
+      - 'charts/llmkube/templates/**'
+      - 'charts/llmkube/values.yaml'
       - 'cmd/main.go'
       - 'config/crd/**'
       - 'config/rbac/**'
       - 'internal/controller/**'
+      - 'internal/watchscope/**'
       - 'hack/kind-e2e-rbac.sh'
       - 'hack/go-mod-download.sh'
       - 'test/crd/inference-extension/**'
@@ -29,10 +36,13 @@ on:
   pull_request:
     paths:
       - 'api/**'
+      - 'charts/llmkube/templates/**'
+      - 'charts/llmkube/values.yaml'
       - 'cmd/main.go'
       - 'config/crd/**'
       - 'config/rbac/**'
       - 'internal/controller/**'
+      - 'internal/watchscope/**'
       - 'hack/kind-e2e-rbac.sh'
       - 'hack/go-mod-download.sh'
       - 'test/crd/inference-extension/**'
@@ -47,9 +57,17 @@ permissions:
 
 jobs:
   test-e2e-rbac:
-    name: Operator under generated RBAC (kind)
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Operator under generated RBAC (kind)
+            target: test-e2e-rbac
+          - name: Operator under namespace-scoped RBAC (kind)
+            target: test-e2e-rbac-namespaced
     env:
       RBAC_E2E_DELETE_CLUSTER: "true"
       RBAC_E2E_WATCH_SECONDS: "120"
@@ -75,10 +93,14 @@ jobs:
           sudo mv ./kind /usr/local/bin/kind
           kind version
 
-      - name: Run the operator under its generated RBAC
+      - name: Install Helm
+        if: matrix.target == 'test-e2e-rbac-namespaced'
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+
+      - name: Run the operator under the RBAC of this mode
         env:
           RBAC_E2E_WORKDIR: ${{ runner.temp }}/rbac-e2e
-        run: make test-e2e-rbac
+        run: make ${{ matrix.target }}
 
       - name: Operator log on failure
         if: failure()
